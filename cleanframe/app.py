@@ -282,12 +282,17 @@ class AnalysisInput(BaseModel):
     media_id: UUID
 
 
+class DetectionInput(AnalysisInput):
+    fade_seconds: float | None = Field(default=None, ge=0, le=1)
+
+
 class Settings(AnalysisInput):
-    mode: Literal["inpaint", "reconstruct", "flat", "inverse"] = "inpaint"
+    mode: Literal["inpaint", "reconstruct", "flat", "inverse", "lettering"] = "inpaint"
     padding: int = Field(default=0, ge=0, le=64)
+    lettering_polarity: Literal["auto", "dark", "light"] = "auto"
     template_id: UUID | None = None
     track: list[Span] = Field(min_length=1, max_length=110000)
-    preset: Literal["balanced", "maximum", "lossless", "archive"] = "balanced"
+    preset: Literal["balanced", "maximum", "lossless", "archive"] = "lossless"
     audio: Literal["copy", "convert"] = "copy"
     space: Literal["encoded", "linear"] = "encoded"
 
@@ -347,7 +352,7 @@ def run_job(context):
         media = get("media", job["media_id"])
         source = ROOT / "media" / media["id"] / ("source" + media["suffix"])
         if job["kind"] == "analysis":
-            job["result"] = detect(source, media, context)
+            job["result"] = detect(source, media, context, fade_seconds=job.get("fade_seconds"))
         else:
             settings = job["settings"]
             preview = job["kind"] == "preview"
@@ -413,8 +418,8 @@ def capabilities():
 
 
 @app.post("/api/jobs/analysis", status_code=202)
-def analyze(settings: AnalysisInput):
-    return queue_job("analysis", settings.media_id.hex)
+def analyze(settings: DetectionInput):
+    return queue_job("analysis", settings.media_id.hex, fade_seconds=settings.fade_seconds)
 
 
 @app.post("/api/jobs/preview", status_code=202)
@@ -433,7 +438,7 @@ def full_export(settings: ExportInput):
     validate_settings(settings, media, full=True)
     approved = get("jobs", settings.approved_preview.hex)
     data = serialized(settings)
-    previous = {"padding": 0, "restoration_version": 1, **approved.get("settings", {})}
+    previous = {"padding": 0, "restoration_version": 1, "lettering_polarity": "dark", **approved.get("settings", {})}
     if approved["kind"] != "preview" or approved["status"] != "complete" or previous != data:
         raise HTTPException(409, "Generate and approve a new preview for these settings.")
     return queue_job("export", media["id"], settings=data)

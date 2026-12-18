@@ -7,13 +7,14 @@ import type { Box, Span, Stroke } from "./editor-types";
 const Overlay = dynamic(() => import("./overlay"), { ssr: false });
 type Media = { id: string; name: string; width: number; height: number; sar?: string; fps: string; frames: number; duration: number; audio: { codec_name: string }[] };
 type Job = { id: string; kind: "analysis" | "preview" | "export"; status: string; detail: string; progress: number; start_frame?: number; extension?: string;
-  result?: { track: Span[]; warning: string; automatic_coverage: number } };
+  result?: { track: Span[]; warning: string; automatic_coverage: number; fade_frames?: number } };
 type Template = { id: string; name: string };
 type Preset = "balanced" | "maximum" | "lossless" | "archive";
-type Mode = "inpaint" | "reconstruct" | "flat" | "inverse";
+type Mode = "inpaint" | "reconstruct" | "flat" | "inverse" | "lettering";
 type Review = { preview: Job; media: Media; settings: {
   track: Span[]; preset: Preset; mode: Mode; padding?: number; template_id: string | null;
   space: "encoded" | "linear"; audio: "copy" | "convert";
+  lettering_polarity?: "auto" | "dark" | "light";
 } };
 
 const pending = (job: Job | null) => job?.status === "queued" || job?.status === "running";
@@ -80,10 +81,11 @@ export default function Home() {
   const [radius, setRadius] = useState(12);
   const [mode, setMode] = useState<Mode>("inpaint");
   const [reconstructionReady, setReconstructionReady] = useState(false);
-  const [padding, setPadding] = useState(24);
+  const [padding, setPadding] = useState(8);
+  const [polarity, setPolarity] = useState<"auto" | "dark" | "light">("auto");
   const [template, setTemplate] = useState<Template | null>(null);
   const [space, setSpace] = useState<"encoded" | "linear">("encoded");
-  const [preset, setPreset] = useState<Preset>("balanced");
+  const [preset, setPreset] = useState<Preset>("lossless");
   const [audio, setAudio] = useState<"copy" | "convert">("copy");
   const [previewSeconds, setPreviewSeconds] = useState(4);
   const [approved, setApproved] = useState(false);
@@ -129,6 +131,7 @@ export default function Home() {
       setMode(settings.mode);
       setPreset(settings.preset);
       setPadding(settings.padding ?? 0);
+      setPolarity(settings.lettering_polarity ?? "dark");
       setSpace(settings.space);
       setAudio(settings.audio);
       setTemplate(settings.template_id ? { id: settings.template_id, name: "Saved RGBA template" } : null);
@@ -155,7 +158,8 @@ export default function Home() {
           if (current.kind === "analysis" && current.result && ignoredAnalysis.current !== current.id) {
             setTrack(current.result.track);
             setRange(null);
-            setNotice(`${Math.round(current.result.automatic_coverage * 100)}% automatic coverage. ${current.result.warning}`);
+            const fades = current.result.fade_frames ? ` Check ${current.result.fade_frames} frames added around fades.` : "";
+            setNotice(`${Math.round(current.result.automatic_coverage * 100)}% automatic coverage.${fades} ${current.result.warning}`);
           }
           if (current.kind === "preview") setPreview(current);
           if (current.kind === "export") setExported(current);
@@ -203,7 +207,7 @@ export default function Home() {
       const imported = await uploadVideo(selectedFile, setUploadProgress);
       setSelectedFile(null); setAuthorized(false); setUploadProgress(null);
       setMedia(imported); setTrack(zeroTrack(imported)); setFrame(0); setRange(null); setTool("view");
-      setJob(null); setNotice(""); invalidate();
+      setJob(null); setNotice(""); setPolarity("auto"); invalidate();
       setJob(await api<Job>("/api/jobs/analysis", "POST", { media_id: imported.id }));
     });
   }
@@ -275,7 +279,7 @@ export default function Home() {
 
   function settings() {
     return { media_id: media?.id, track, preset, mode, template_id: template?.id ?? null, space, audio,
-      padding: mode === "inverse" ? 0 : padding };
+      padding: mode === "inverse" ? 0 : padding, lettering_polarity: polarity };
   }
 
   function resetCompare() {
@@ -403,14 +407,21 @@ export default function Home() {
         <aside className="right" aria-label="Restoration controls">
           <section className="panel control">
             <div className="panel-head"><h2>Restoration</h2></div>
-            <label>Method<select value={mode} disabled={jobsBusy} onChange={(e) => { setMode(e.target.value as Mode); invalidate(); }}>
+            <label>Method<select value={mode} disabled={jobsBusy} onChange={(e) => {
+              const next = e.target.value as Mode; setMode(next);
+              if (next === "lettering") setPadding(12);
+              invalidate();
+            }}>
+              <option value="lettering">Remove lettering by strokes</option>
               {reconstructionReady && <option value="reconstruct">Reconstruct background (AI)</option>}
               <option value="flat">Fill solid background</option><option value="inpaint">Fast fill</option>
               <option value="inverse">Inverse blend with RGBA template</option>
             </select></label>
             {mode !== "inverse" && <label>Mask padding (pixels)<input type="number" min={0} max={64} value={padding}
               disabled={jobsBusy} onChange={(e) => { setPadding(Math.round(Math.min(64, Math.max(0, Number(e.target.value))))); invalidate(); }} />
-              <span className="small muted">The outer outline includes nearby edges. Brush masks follow your strokes.</span></label>}
+              <span className="small muted">{mode === "lettering" ? "The outer outline lets partly selected letters be removed completely."
+                : "The outer outline includes nearby edges. Brush masks follow your strokes."}</span></label>}
+            {mode === "lettering" && <p className="small muted">CleanFrame detects light or dark lettering in your selection and repairs the strokes.</p>}
             {mode === "reconstruct" && <p className="small muted">Works locally. Moving backgrounds can take longer to reconstruct.</p>}
             {mode === "flat" && <p className="small muted">Use for text on a mostly solid panel. Keep its border outside the mask.</p>}
             {mode === "inverse" && <>
@@ -462,6 +473,7 @@ export default function Home() {
               <option value="balanced">Balanced · MP4</option><option value="maximum">Maximum quality · MP4</option>
               <option value="lossless">Lossless · MP4</option><option value="archive">Lossless archive · MKV</option>
             </select></label>
+            {(preset === "lossless" || preset === "archive") && <p className="small muted">Preserves decoded pixels outside the repair. Files can be larger.</p>}
             {media && media.audio.length > 0 && <label>Audio<select value={audio} disabled={jobsBusy} onChange={(e) => { setAudio(e.target.value as "copy" | "convert"); invalidate(); }}>
               <option value="copy">Keep original streams</option><option value="convert">I approve conversion to AAC</option>
             </select></label>}
@@ -470,7 +482,10 @@ export default function Home() {
             </select></label>
             <button className="wide" disabled={!canEdit || jobsBusy || !track.some((item) => item.box)} onClick={() => void run(async () => {
               invalidate();
-              setJob(await api<Job>("/api/jobs/preview", "POST", { ...settings(), start: frame, seconds: previewSeconds }));
+              setPolarity("auto");
+              setJob(await api<Job>("/api/jobs/preview", "POST", {
+                ...settings(), lettering_polarity: "auto", start: frame, seconds: previewSeconds,
+              }));
             })}>Generate preview</button>
             {preview && <label className="permit"><input type="checkbox" checked={approved} onChange={(e) => setApproved(e.target.checked)} />
               I reviewed and approve this track and preview</label>}

@@ -11,9 +11,10 @@ from fastapi.testclient import TestClient
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
 from cleanframe import app as application
+from cleanframe.detect import extend_fades
 from cleanframe.harmonize import match_surrounding_color
 from cleanframe.media import ffmpeg
-from cleanframe.restore import apply_region, load_template, padded_track
+from cleanframe.restore import apply_region, effective_mask, load_template, padded_track, prepare_repair, rasterize
 
 
 def make_clip(path, size=(1280, 720), fps="30000/1001", frames=96, overlay=True, moving=True):
@@ -245,6 +246,75 @@ class WorkflowTest(unittest.TestCase):
         cleaned, _, _ = apply_region(frame, meta, span, flat=True, check_unmasked=True)
         expected = np.broadcast_to(gradient[27:51], (16, 24))
         np.testing.assert_allclose(cleaned[13:29, 27:51], expected, atol=2)
+
+    def test_lettering_follows_strokes_and_can_complete_a_partially_selected_letter(self):
+        meta = {"width": 128, "height": 80, "color": {}}
+        clean = np.full((120, 128), 128, np.uint8)
+        clean[:80] = 222
+        clean[22:63, 4:124] = 172
+        frame = clean.copy()
+        frame[33:52, 27:31] = 40
+        frame[33:37, 27:41] = 40
+        frame[33:52, 56:60] = 45
+        frame[33:38, 56:67] = 45
+        span = {"box": [24, 33, 69, 16], "strokes": []}
+        initial = rasterize(span, meta["width"], meta["height"])
+        mask = effective_mask(frame, meta, initial, "lettering", 8)
+        restored, _, edited = apply_region(frame, meta, span, prepared=mask, lettering=True, check_unmasked=True)
+        self.assertGreater(edited, 100)
+        self.assertLess(edited, 550)
+        np.testing.assert_equal(restored[:80], clean[:80])
+
+    def test_lettering_lossless_export_preserves_all_unmasked_samples(self):
+        clip = self.folder / "lettering.mp4"
+        subprocess.run(ffmpeg("-f", "lavfi", "-i", "color=c=yellow:size=320x240:rate=8",
+                              "-vf", "drawbox=x=84:y=88:w=8:h=34:t=fill:color=black,"
+                              "drawbox=x=84:y=88:w=28:h=7:t=fill:color=black",
+                              "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip),
+                       check=True, capture_output=True)
+        media = self.upload(clip)
+        args = {"media_id": media["id"], "mode": "lettering", "padding": 8,
+                "track": [{"start": 0, "end": media["frames"], "box": [80, 82, 40, 45]}]}
+        preview = self.wait(self.request("POST", "/api/jobs/preview", 202, json=args).json())
+        report = self.wait(self.request("POST", "/api/jobs", 202, json={
+            **args, "approved_preview": preview["id"],
+        }).json())["report"]
+        self.assertGreater(report["edited_luma_samples"], 0)
+        self.assertEqual(report["preset"], "lossless")
+        self.assertEqual(report["unmasked_samples_changed_after_encoding"], 0)
+        self.assertEqual(report["lettering_polarity"], "auto")
+        self.assertEqual(report["lettering_frames"], {"dark": media["frames"], "light": 0})
+
+    def test_light_lettering_repairs_bright_strokes_on_a_dark_surface(self):
+        meta = {"width": 90, "height": 60, "color": {}}
+        original = np.full((90, 90), 128, np.uint8)
+        original[:60] = 44
+        marked = original.copy()
+        marked[17:43, 28:32] = 207
+        marked[17:23, 28:47] = 207
+        span = {"box": [24, 19, 30, 23], "strokes": []}
+        prepared = rasterize(span, meta["width"], meta["height"])
+        mask, polarity = prepare_repair(marked, meta, prepared, "lettering", 6, "auto")
+        self.assertEqual(polarity, "light")
+        restored, _, edited = apply_region(marked, meta, span, prepared=mask,
+                                           lettering=True, polarity=polarity, check_unmasked=True)
+        self.assertGreater(edited, 100)
+        np.testing.assert_equal(restored, original)
+
+    def test_fade_recovery_uses_faint_matches_and_stops_at_scene_cuts_and_jumps(self):
+        def span(start, end, box):
+            return {"start": start, "end": end, "box": box, "strokes": [],
+                    "confidence": "proposed" if box else "missing"}
+
+        here, shifted, there = [20, 50, 60, 20], [22, 50, 60, 20], [420, 50, 60, 20]
+        track = [span(0, 5, None), span(5, 10, here), span(10, 12, None), span(12, 20, shifted),
+                 span(20, 22, None), span(22, 27, there), span(27, 30, None)]
+        result, recovered = extend_fades(track, 3, [27], {4: here, 3: here, 27: there})
+        review = [frame for entry in result if entry["confidence"] == "review" for frame in range(entry["start"], entry["end"])]
+        self.assertEqual(review, [3, 4, 10, 11])
+        self.assertEqual(recovered, 4)
+        self.assertEqual(extend_fades(track, 0, [], {}), (track, 0))
+        self.assertEqual(extend_fades(track, 8, [27], {}, bridge_limit=1), (track, 0))
 
     def test_reconstruction_matches_surrounding_color_without_restoring_masked_text(self):
         original = np.empty((72, 88, 3), np.uint8)

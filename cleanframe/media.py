@@ -164,6 +164,23 @@ def audio_hash(path, index, context):
         return result.strip().decode()
 
 
+def audio_timeline(path, index, time_base, video_start, context):
+    command = ["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", f"a:{index}",
+               "-show_entries", "packet=pts,duration", "-of", "json", str(path)]
+    with process(command, context, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        output, _ = child.communicate()
+        context.check()
+        if child.returncode:
+            raise ValueError("Could not verify the audio packet timing.")
+    packets = sorted((int(packet["pts"]), int(packet.get("duration", 0)))
+                     for packet in json.loads(output).get("packets", []) if packet.get("pts") not in {None, "N/A"})
+    if not packets:
+        raise ValueError("Audio has no presentation timestamps to verify.")
+    base = Fraction(time_base)
+    return ([float(pts * base) - video_start for pts, _ in packets],
+            float((packets[-1][0] + packets[-1][1]) * base) - video_start)
+
+
 def verify(path, source, meta, frames, context, preview=False):
     data = probe(path)
     video = next(stream for stream in data["streams"] if stream["codec_type"] == "video")
@@ -196,13 +213,20 @@ def verify(path, source, meta, frames, context, preview=False):
             output_start = float(after.get("start_time", 0)) - float(pts[0] * base)
             if abs(output_start - original_start) > 0.05:
                 raise ValueError("Output audio start differs from the original by more than 50 ms.")
-            if before.get("duration") and after.get("duration") and abs(float(before["duration"]) - float(after["duration"])) > 0.05:
-                raise ValueError("Output audio duration differs from the original by more than 50 ms.")
+            source_pts, source_end = audio_timeline(source, index, before["time_base"], meta["start"], context)
+            export_pts, export_end = audio_timeline(path, index, after["time_base"], float(pts[0] * base), context)
+            tail_shift = export_end - source_end
+            if abs(tail_shift) > 0.05:
+                raise ValueError("Output audio end differs from the original by more than 50 ms.")
             copied = before["codec_name"] == after["codec_name"] and audio_hash(source, index, context) == audio_hash(path, index, context)
-            if meta.get("audio_treatment") == "copy" and not copied:
-                raise ValueError("Output failed audio stream-copy verification.")
+            if meta.get("audio_treatment") == "copy":
+                if not copied:
+                    raise ValueError("Output failed audio stream-copy verification.")
+                precision = max(float(Fraction(before["time_base"])), float(Fraction(after["time_base"])))
+                if len(source_pts) != len(export_pts) or any(abs(a - b) > precision + 0.001 for a, b in zip(source_pts, export_pts)):
+                    raise ValueError("Output did not preserve the original audio packet timestamps.")
             audio.append({"track": index + 1, "codec": after["codec_name"], "payload_matches_source": copied,
-                          "shift_seconds": round(output_start - original_start, 6)})
+                          "shift_seconds": round(output_start - original_start, 6), "end_shift_seconds": round(tail_shift, 6)})
     return {"decoded": True, "frames": frames, "width": video["width"], "height": video["height"], "sar": str(sar),
             "rounding_tolerance_seconds": float(base), "audio": audio, "sha256": file_hash(path)}
 

@@ -1,4 +1,4 @@
-from collections import defaultdict
+from bisect import bisect_right
 from fractions import Fraction
 
 import cv2
@@ -85,9 +85,64 @@ def append_span(spans, index, box, confidence):
         spans.append({"start": index, "end": index + 1, "box": box, "confidence": confidence, "strokes": []})
 
 
-def detect(path, meta, context):
+def nearby(a, b):
+    return abs(a[0] - b[0]) <= max(6, a[2] * 0.15) and abs(a[1] - b[1]) <= max(6, a[3] * 0.2)
+
+
+def extend_fades(spans, limit, cuts, faint, bridge_limit=None):
+    if not limit:
+        return spans, 0
+    bridge_limit = limit if bridge_limit is None else bridge_limit
+    result = []
+    recovered = 0
+    for index, span in enumerate(spans):
+        start, end = span["start"], span["end"]
+        if span["box"] is not None:
+            result.append(span)
+            continue
+        before = spans[index - 1]["box"] if index else None
+        after = spans[index + 1]["box"] if index + 1 < len(spans) else None
+        start_scene = bisect_right(cuts, start - 1)
+        end_scene = bisect_right(cuts, end)
+        proposed = {}
+        if before and after and end-start <= bridge_limit and start_scene == end_scene and nearby(before, after):
+            for frame in range(start, end):
+                proportion = (frame - start + 1) / (end - start + 1)
+                proposed[frame] = [round(a + (b - a) * proportion) for a, b in zip(before, after)]
+        elif not (before and after and not nearby(before, after)):
+            edges = (
+                (before, start_scene, range(start, min(end, start + limit))),
+                (after, end_scene, range(end - 1, max(start, end - limit) - 1, -1)),
+            )
+            for box, scene, positions in edges:
+                if box is None:
+                    continue
+                for frame in positions:
+                    candidate = faint.get(frame)
+                    if candidate is None or bisect_right(cuts, frame) != scene or not nearby(box, candidate):
+                        break
+                    proposed[frame] = candidate
+        if not proposed:
+            result.append(span)
+            continue
+        cursor = start
+        for frame, candidate in sorted(proposed.items()):
+            if frame > cursor:
+                result.append({**span, "start": cursor, "end": frame})
+            append_span(result, frame, candidate, "review")
+            cursor = frame + 1
+        if cursor < end:
+            result.append({**span, "start": cursor})
+        recovered += len(proposed)
+    return result, recovered
+
+
+def detect(path, meta, context, fade_seconds=None):
     total = meta["frames"]
     fps = float(Fraction(meta["fps"]))
+    fade_enabled = fade_seconds is None or fade_seconds > 0
+    bridge = round(fps * 0.25) if fade_seconds is None else None
+    fade_limit = round(fps * (0.75 if fade_seconds is None else fade_seconds))
     scale = min(1, 432 / max(meta["width"], meta["height"]))
     size = (max(2, round(meta["width"] * scale)), max(2, round(meta["height"] * scale)))
     scale_x, scale_y = size[0] / meta["width"], size[1] / meta["height"]
@@ -102,36 +157,42 @@ def detect(path, meta, context):
     patch = learn(samples)
     if patch is None:
         return {"track": [{"start": 0, "end": total, "box": None, "confidence": "missing", "strokes": []}],
-                "automatic_coverage": 0, "warning": "No recurring watermark was found. Mark an area manually."}
+                "automatic_coverage": 0, "fade_frames": 0, "warning": "No recurring watermark was found. Mark an area manually."}
     spans = []
     previous = None
     position = None
-    counts = defaultdict(int)
+    cuts, faint = [], {}
     search_interval = max(1, round(fps / 5))
     for index, gray in enumerate(read_detection_frames(path, size, context)):
         detail = features(gray)
         cut = previous is not None and float(cv2.mean(cv2.absdiff(gray, previous))[0]) > 32
+        if cut:
+            cuts.append(index)
         score, point = locate(detail, patch, position) if position is not None and not cut else (0, None)
         if cut or score < 0.49 or index % search_interval == 0:
             global_score, global_point = locate(detail, patch)
             if global_score > score + 0.025 or point is None or score < 0.49:
                 score, point = global_score, global_point
-        if score < 0.43:
-            box, confidence = None, "missing"
-            position = None
-        else:
-            jumped = position is not None and max(abs(point[0] - position[0]), abs(point[1] - position[1])) > 12
-            position = point
+        box = None
+        if score >= (0.28 if fade_enabled else 0.43):
             box = scale_box(point, patch, scale_x, meta)
             if scale_x != scale_y:
                 y = max(0, int(point[1] / scale_y) - 2)
                 box[1] = y
                 box[3] = min(meta["height"], int((point[1] + patch.shape[0]) / scale_y + 2.99)) - y
+        if score < 0.43:
+            if box is not None:
+                faint[index] = box
+            box, confidence, position = None, "missing", None
+        else:
+            jumped = position is not None and max(abs(point[0] - position[0]), abs(point[1] - position[1])) > 12
+            position = point
             confidence = "review" if score < 0.58 or cut or jumped else "proposed"
-        counts[confidence] += 1
         append_span(spans, index, box, confidence)
         previous = gray
         if index % 15 == 0:
             context.update(0.35 + 0.65 * index / total, "Tracking the watermark")
-    return {"track": spans, "automatic_coverage": (counts["proposed"] + counts["review"]) / total,
+    spans, recovered = extend_fades(spans, fade_limit, cuts, faint, bridge_limit=bridge)
+    covered = sum(span["end"] - span["start"] for span in spans if span["box"])
+    return {"track": spans, "automatic_coverage": covered / total, "fade_frames": recovered,
             "warning": "Review every proposed position. Missing intervals need a mark or an explicit skip."}

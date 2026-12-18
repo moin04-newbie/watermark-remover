@@ -7,11 +7,13 @@ import cv2
 import numpy as np
 
 from .harmonize import fit_solid_surface, match_surrounding_color
+from .lettering import infer_polarity, lettering_mask, replace_strokes
 from .media import ffmpeg, process, read_frames, verify
 
 
 PRESETS = {"balanced": 18, "maximum": 15, "lossless": 0, "archive": None}
-RESTORATION_VERSION = {"inpaint": 1, "inverse": 1, "flat": 2, "reconstruct": 2}
+RESTORATION_VERSION = {"inpaint": 1, "inverse": 1, "flat": 2, "reconstruct": 2, "lettering": 1}
+PREVIEW_CRF = 10
 
 
 def load_template(path):
@@ -59,6 +61,37 @@ def rasterize(span, width, height):
         for a, b in zip(points, points[1:]):
             cv2.line(mask, a, b, 255, radius * 2)
     return (left, top, right, bottom), mask
+
+
+def effective_mask(frame, meta, prepared, mode, lettering_padding=0, polarity="dark"):
+    if prepared is None or mode != "lettering":
+        return prepared
+    bounds, selected = prepared
+    if lettering_padding:
+        left, top, right, bottom = bounds
+        x, y = max(0, left - lettering_padding) & ~1, max(0, top - lettering_padding) & ~1
+        end_x = min(meta["width"], (right + lettering_padding + 1) & ~1)
+        end_y = min(meta["height"], (bottom + lettering_padding + 1) & ~1)
+        expanded = np.zeros((end_y - y, end_x - x), dtype=np.uint8)
+        expanded[top-y:bottom-y, left-x:right-x] = selected
+        bounds, selected = (x, y, end_x, end_y), expanded
+    return bounds, lettering_mask(frame[:meta["height"]], bounds, selected,
+                                  complete_strokes=bool(lettering_padding), polarity=polarity)
+
+
+def prepare_repair(frame, meta, prepared, mode, padding, polarity):
+    if prepared is None or mode != "lettering":
+        return prepared, polarity
+    automatic = polarity == "auto"
+    if automatic:
+        polarity = infer_polarity(frame[:meta["height"]], *prepared)
+    repair = effective_mask(frame, meta, prepared, mode, padding, polarity)
+    if automatic and not np.any(repair[1]):
+        opposite = "light" if polarity == "dark" else "dark"
+        alternate = effective_mask(frame, meta, prepared, mode, padding, opposite)
+        if np.any(alternate[1]):
+            return alternate, opposite
+    return repair, polarity
 
 
 def chroma_mask(mask):
@@ -207,7 +240,8 @@ def inverse(planes, mask, bounds, span, template, meta, space):
     return clipped, int(np.count_nonzero(active))
 
 
-def apply_region(frame, meta, span, template=None, space="encoded", prepared=None, check_unmasked=False, reconstruct=None, flat=False):
+def apply_region(frame, meta, span, template=None, space="encoded", prepared=None, check_unmasked=False, reconstruct=None, flat=False,
+                 lettering=False, polarity="dark"):
     width, height = meta["width"], meta["height"]
     bounds, mask = prepared if prepared is not None else rasterize(span, width, height)
     left, top, _, _ = bounds
@@ -220,6 +254,23 @@ def apply_region(frame, meta, span, template=None, space="encoded", prepared=Non
         clipped, pixels = 0, int(np.count_nonzero(mask))
     elif flat:
         fill_flat_background((yy, uu, vv), mask, bounds)
+        clipped, pixels = 0, int(np.count_nonzero(mask))
+    elif lettering:
+        if not np.any(mask):
+            return frame, 0, 0
+        original_luma = frame[:height]
+
+        def background_luma(y, x, h, w):
+            region = original_luma[y:y+h, x:x+w]
+            return region > 135 if polarity == "dark" else region < 120
+
+        def background_chroma(y, x, h, w):
+            return chroma_mask(np.uint8(background_luma(y*2, x*2, h*2, w*2)))
+
+        replace_strokes(yy, mask, left, top, background_luma)
+        submask = chroma_mask(mask)
+        replace_strokes(uu, submask, left // 2, top // 2, background_chroma)
+        replace_strokes(vv, submask, left // 2, top // 2, background_chroma)
         clipped, pixels = 0, int(np.count_nonzero(mask))
     else:
         patch_plane(yy, mask, left, top)
@@ -284,7 +335,7 @@ def unmasked_differences(original, other, meta, prepared):
         yield diff
 
 
-def compare_export(output, source, meta, track, start, count, context, processed_digest):
+def compare_export(output, source, meta, track, start, count, context, processed_digest, mode, lettering_padding, polarity):
     source_frames = read_frames(source, meta, context, start, count)
     exported_frames = read_frames(output, meta, context, 0, count)
     starts = [entry["start"] for entry in track]
@@ -300,7 +351,9 @@ def compare_export(output, source, meta, track, start, count, context, processed
         previous_span = span
         if processed_digest is not None:
             decoded_hash.update(exported)
-        for diff in unmasked_differences(original, exported, meta, prepared):
+        amount = lettering_padding if span and not span["strokes"] else 0
+        current_mask, _ = prepare_repair(original, meta, prepared, mode, amount, polarity)
+        for diff in unmasked_differences(original, exported, meta, current_mask):
             changed += cv2.countNonZero(diff)
             absolute_difference += round(cv2.sumElems(diff)[0])
         verified += 1
@@ -327,13 +380,15 @@ def render(source, output, meta, settings, context, template=None, start=0, coun
         context.update(0, "Loading the reconstruction model")
         reconstruct = Reconstruction()
     padding = settings.get("padding", 0) if mode != "inverse" else 0
-    track = padded_track(settings["track"], padding, meta)
+    lettering_padding = padding if mode == "lettering" else 0
+    polarity = settings.get("lettering_polarity", "auto")
+    track = padded_track(settings["track"], padding, meta) if mode != "lettering" else settings["track"]
     starts = [span["start"] for span in track]
     preset = "balanced" if preview else settings["preset"]
     if preset == "archive":
         encoding = ["-c:v", "ffv1", "-level", "3"]
     else:
-        encoding = ["-c:v", "libx264", "-preset", "veryfast" if preview else "fast", "-crf", PRESETS[preset],
+        encoding = ["-c:v", "libx264", "-preset", "veryfast" if preview else "fast", "-crf", PREVIEW_CRF if preview else PRESETS[preset],
                     "-movflags", "+faststart"]
     mapping = ["-map", "0:v:0", "-an"]
     inputs = []
@@ -349,6 +404,7 @@ def render(source, output, meta, settings, context, template=None, start=0, coun
                      "-map_metadata", "-1", "-vf", f"setsar=sar={sar}:max=65535", *encoding, "-pix_fmt", "yuv420p", *color_options(meta),
                      "-fps_mode", "passthrough", "-avoid_negative_ts", "disabled", output)
     clipped = edited = frame_count = 0
+    lettering_frames = {"dark": 0, "light": 0}
     processed_hash = hashlib.sha256()
     error_log = output.with_suffix(".ffmpeg.log")
     try:
@@ -359,8 +415,13 @@ def render(source, output, meta, settings, context, template=None, start=0, coun
                 if span is not None:
                     if span is not previous_span:
                         prepared = rasterize(span, meta["width"], meta["height"])
-                    frame, bad, pixels = apply_region(frame, meta, span, template, settings["space"], prepared,
-                                                      check_unmasked=True, reconstruct=reconstruct, flat=mode == "flat")
+                    amount = lettering_padding if not span["strokes"] else 0
+                    current_mask, detected_polarity = prepare_repair(frame, meta, prepared, mode, amount, polarity)
+                    frame, bad, pixels = apply_region(frame, meta, span, template, settings["space"], current_mask,
+                                                      check_unmasked=True, reconstruct=reconstruct, flat=mode == "flat",
+                                                      lettering=mode == "lettering", polarity=detected_polarity)
+                    if mode == "lettering" and pixels:
+                        lettering_frames[detected_polarity] += 1
                     clipped += bad
                     edited += pixels
                 previous_span = span
@@ -386,12 +447,18 @@ def render(source, output, meta, settings, context, template=None, start=0, coun
     if frame_count != count:
         raise ValueError(f"Decoded {frame_count} frames, expected {count}.")
     if edited == 0:
+        if mode == "lettering":
+            raise ValueError("No contrasting lettering was found in the selected area. Adjust the box or try another cleanup method.")
         raise ValueError("This range has no selected watermark pixels. Move the preview or adjust the track.")
     context.update(0.78, "Verifying timing and audio")
     result = verify(output, source, {**meta, "audio_treatment": "convert" if convert else "copy"}, count, context, preview)
     digest = processed_hash.digest() if preset in {"lossless", "archive"} else None
-    result.update(compare_export(output, source, meta, track, start, count, context, digest))
-    return {**result, "preset": preset, "mode": mode, "restoration_version": RESTORATION_VERSION[mode], "padding_pixels": padding,
+    result.update(compare_export(output, source, meta, track, start, count, context, digest, mode, lettering_padding, polarity))
+    if mode == "lettering":
+        result["lettering_polarity"] = polarity
+        result["lettering_frames"] = lettering_frames
+    return {**result, "preset": "high-quality preview" if preview else preset, "mode": mode,
+            "restoration_version": RESTORATION_VERSION[mode], "padding_pixels": padding,
             "reconstruction_runs": reconstruct.inferences if reconstruct else 0,
             "start_frame": start, "edited_luma_samples": edited,
             "clipped_restoration_pixels": clipped, "audio_treatment": "none" if preview or not meta["audio"] else settings["audio"],
