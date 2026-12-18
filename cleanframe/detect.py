@@ -1,0 +1,137 @@
+from collections import defaultdict
+from fractions import Fraction
+
+import cv2
+import numpy as np
+
+from .media import read_detection_frames
+
+
+def features(gray):
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    bright = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+    return cv2.max(bright, dark)
+
+
+def candidates(detail):
+    height, width = detail.shape
+    binary = np.uint8(detail > 25) * 255
+    groups = cv2.dilate(binary, np.ones((5, 11), np.uint8))
+    contours, _ = cv2.findContours(groups, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    regions = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not (14 <= w <= width * 0.46 and 8 <= h <= height * 0.17 and w * h <= width * height * 0.055):
+            continue
+        region = detail[y:y+h, x:x+w]
+        density = np.mean(region > 25)
+        if not 0.035 <= density <= 0.62:
+            continue
+        edge = min(x, y, width - x - w, height - y - h) / min(width, height)
+        priority = min(1, 0.23 / max(edge, 0.01)) * min(1, np.percentile(region, 94) / 90)
+        regions.append((priority, region.copy()))
+    return sorted(regions, key=lambda item: item[0], reverse=True)[:5]
+
+
+def locate(detail, patch, around=None):
+    height, width = detail.shape
+    ph, pw = patch.shape
+    x, y, right, bottom = 0, 0, width, height
+    if around is not None:
+        px, py = around
+        margin = max(14, min(pw, ph))
+        x, y = max(0, px - margin), max(0, py - margin)
+        right, bottom = min(width, px + pw + margin), min(height, py + ph + margin)
+    scores = cv2.matchTemplate(detail[y:bottom, x:right], patch, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (px, py) = cv2.minMaxLoc(scores)
+    return float(score), (px + x, py + y)
+
+
+def learn(samples):
+    best = None
+    pool = []
+    for detail in samples[:12]:
+        pool.extend(candidates(detail))
+    for prior, patch in pool:
+        matches = [locate(detail, patch) for detail in samples]
+        accepted = [(score, point) for score, point in matches if score >= 0.47]
+        if len(accepted) < max(3, len(samples) * 0.50):
+            continue
+        points = np.array([point for _, point in accepted])
+        spread = np.max(np.ptp(points, axis=0))
+        # A repeating signature at distinct positions is stronger evidence than a
+        # stationary graphic. Stationary candidates still need manual approval.
+        motion_bonus = 0.10 if spread > max(18, patch.shape[1] // 2) else 0
+        rank = (sum(score for score, _ in accepted) / len(samples)) * (0.85 + prior * 0.15) + motion_bonus
+        if best is None or rank > best[0]:
+            best = (rank, patch)
+    return best[1] if best else None
+
+
+def scale_box(point, patch, scale, meta):
+    px, py = point
+    h, w = patch.shape
+    x, y = max(0, int(px / scale) - 2), max(0, int(py / scale) - 2)
+    right = min(meta["width"], int((px + w) / scale + 2.99))
+    bottom = min(meta["height"], int((py + h) / scale + 2.99))
+    return [x, y, right - x, bottom - y]
+
+
+def append_span(spans, index, box, confidence):
+    if spans and spans[-1]["box"] == box and spans[-1]["confidence"] == confidence:
+        spans[-1]["end"] = index + 1
+    else:
+        spans.append({"start": index, "end": index + 1, "box": box, "confidence": confidence, "strokes": []})
+
+
+def detect(path, meta, context):
+    total = meta["frames"]
+    fps = float(Fraction(meta["fps"]))
+    scale = min(1, 432 / max(meta["width"], meta["height"]))
+    size = (max(2, round(meta["width"] * scale)), max(2, round(meta["height"] * scale)))
+    scale_x, scale_y = size[0] / meta["width"], size[1] / meta["height"]
+
+    samples = []
+    sample_frames = set(np.linspace(0, max(0, total - 1), min(18, total), dtype=int))
+    for index, gray in enumerate(read_detection_frames(path, size, context)):
+        if index in sample_frames:
+            samples.append(features(gray))
+        if index % 30 == 0:
+            context.update(0.35 * index / total, "Sampling the video")
+    patch = learn(samples)
+    if patch is None:
+        return {"track": [{"start": 0, "end": total, "box": None, "confidence": "missing", "strokes": []}],
+                "automatic_coverage": 0, "warning": "No recurring watermark was found. Mark an area manually."}
+    spans = []
+    previous = None
+    position = None
+    counts = defaultdict(int)
+    search_interval = max(1, round(fps / 5))
+    for index, gray in enumerate(read_detection_frames(path, size, context)):
+        detail = features(gray)
+        cut = previous is not None and float(cv2.mean(cv2.absdiff(gray, previous))[0]) > 32
+        score, point = locate(detail, patch, position) if position is not None and not cut else (0, None)
+        if cut or score < 0.49 or index % search_interval == 0:
+            global_score, global_point = locate(detail, patch)
+            if global_score > score + 0.025 or point is None or score < 0.49:
+                score, point = global_score, global_point
+        if score < 0.43:
+            box, confidence = None, "missing"
+            position = None
+        else:
+            jumped = position is not None and max(abs(point[0] - position[0]), abs(point[1] - position[1])) > 12
+            position = point
+            box = scale_box(point, patch, scale_x, meta)
+            if scale_x != scale_y:
+                y = max(0, int(point[1] / scale_y) - 2)
+                box[1] = y
+                box[3] = min(meta["height"], int((point[1] + patch.shape[0]) / scale_y + 2.99)) - y
+            confidence = "review" if score < 0.58 or cut or jumped else "proposed"
+        counts[confidence] += 1
+        append_span(spans, index, box, confidence)
+        previous = gray
+        if index % 15 == 0:
+            context.update(0.35 + 0.65 * index / total, "Tracking the watermark")
+    return {"track": spans, "automatic_coverage": (counts["proposed"] + counts["review"]) / total,
+            "warning": "Review every proposed position. Missing intervals need a mark or an explicit skip."}
